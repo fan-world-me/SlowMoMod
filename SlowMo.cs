@@ -31,6 +31,7 @@ namespace SlowMo
         float baseFixed;
         float ghostTimer;
         bool inputBroken;
+        float inputSuppress;
 
         static float gravK = 1f;
 
@@ -47,7 +48,7 @@ namespace SlowMo
             baseFixed = Time.fixedDeltaTime;
             HeroTime.Clock = Time.timeAsDouble;
             HeroTime.HeroNormalMode = true;
-            SceneManager.sceneLoaded += (_, __) => HeroTime.LevelStart = HeroTime.Clock;
+            SceneManager.sceneLoaded += OnSceneLoaded;
 
             var h = new Harmony("yarik.slowmo");
             PatchHeroTime(h);
@@ -58,11 +59,37 @@ namespace SlowMo
             PatchHeroAnimation(h);
         }
 
+        // ---------------- смена сцены ----------------
+
+        void OnSceneLoaded(Scene scene, LoadSceneMode mode)
+        {
+            // часы героя должны идти синхронно с движком, иначе после входа
+            // в комнату Time.timeAsDouble у героя "отстаёт" и отложенное
+            // нажатие прыжка срабатывает уже в новой комнате
+            HeroTime.Clock = Time.timeAsDouble;
+            HeroTime.LevelStart = HeroTime.Clock;
+            HeroTime.Active = false;
+
+            // на входе игра держит input отложенным; чистим залипшие очереди,
+            // shuttlecock и флаг "прыжок при возврате управления"
+            var hero = HeroController.SilentInstance;
+            if (hero != null)
+            {
+                hero.ResetInputQueues();
+                hero.ClearJumpInputState();
+                hero.ShuttleCockCancel();
+            }
+
+            // ResetInputAxes в FSM заставляет зажатую клавишу читаться как
+            // свежее нажатие - не даём ему переключить slow-mo на входе
+            inputSuppress = Time.unscaledTime + 0.2f;
+        }
+
         // ---------------- ввод, иллюзии ----------------
 
         void Update()
         {
-            if (!inputBroken)
+            if (!inputBroken && Time.unscaledTime >= inputSuppress)
             {
                 try
                 {
@@ -119,15 +146,20 @@ namespace SlowMo
             bool paused = gm != null && gm.isPaused;
             if (paused || Time.timeScale <= 0f)
             {
-                // пауза/фриз: не вмешиваемся, герой видит K = 1
-                HeroTime.K = 1f;
+                // пауза/фриз: не вмешиваемся в timeScale, но K оставляем тем же,
+                // иначе компенсация гравитации рвётся на первый же кадр после фриза
+                HeroTime.K = heroNormal ? cur : 1f;
+                HeroTime.Active = false;
                 Time.fixedDeltaTime = baseFixed;
                 return;
             }
 
             float target = slowOn ? slowScale.Value : 1f;
             cur = Mathf.MoveTowards(cur, target, Time.unscaledDeltaTime * transitionSpeed.Value);
-            HeroTime.K = (slowOn && heroNormal) ? cur : 1f;
+            // K плавно едет вместе с cur: раньше он прыгал в 1 при выключении,
+            // из-за чего gravityScale навсегда оставался умноженным на k
+            HeroTime.K = heroNormal ? cur : 1f;
+            HeroTime.Active = slowOn && heroNormal && cur < 0.999f;
             Time.timeScale = cur;
             Time.fixedDeltaTime = baseFixed * cur;
         }
@@ -244,7 +276,14 @@ namespace SlowMo
                     rb.gravityScale /= k;
                     gravK = k;
                 }
+                else if (gravK != 1f)
+                {
+                    // подстраховка: вернуть гравитацию, если K успел дёрнуться
+                    rb.gravityScale /= gravK;
+                    gravK = 1f;
+                }
             }
+            else gravK = 1f;
             HeroTime.Exit();
         }
 
@@ -313,7 +352,7 @@ namespace SlowMo
 
         static bool TimeDeltaPrefix(ref float __result)
         {
-            if (HeroTime.InHeroContext && HeroTime.HeroNormalMode)
+            if (HeroTime.InHeroContext && HeroTime.Active)
             {
                 __result = Time.unscaledDeltaTime;
                 return false;
@@ -323,7 +362,7 @@ namespace SlowMo
 
         static bool TimeFixedDeltaPrefix(ref float __result)
         {
-            if (HeroTime.InHeroContext && HeroTime.HeroNormalMode)
+            if (HeroTime.InHeroContext && HeroTime.Active)
             {
                 __result = Time.fixedUnscaledDeltaTime;
                 return false;
@@ -333,7 +372,7 @@ namespace SlowMo
 
         static bool TimeTimePrefix(ref float __result)
         {
-            if (HeroTime.InHeroContext && HeroTime.HeroNormalMode)
+            if (HeroTime.InHeroContext && HeroTime.Active)
             {
                 __result = (float)HeroTime.Clock;
                 return false;
@@ -343,7 +382,7 @@ namespace SlowMo
 
         static bool TimeTimeAsDoublePrefix(ref double __result)
         {
-            if (HeroTime.InHeroContext && HeroTime.HeroNormalMode)
+            if (HeroTime.InHeroContext && HeroTime.Active)
             {
                 __result = HeroTime.Clock;
                 return false;
@@ -353,7 +392,7 @@ namespace SlowMo
 
         static bool TimeSinceLevelLoadPrefix(ref float __result)
         {
-            if (HeroTime.InHeroContext && HeroTime.HeroNormalMode)
+            if (HeroTime.InHeroContext && HeroTime.Active)
             {
                 __result = (float)(HeroTime.Clock - HeroTime.LevelStart);
                 return false;
@@ -422,6 +461,9 @@ namespace SlowMo
         public static double Clock;
         public static double LevelStart;
         public static bool HeroNormalMode = true;
+        // Time.* подменяем только пока реально идёт замедление,
+        // в обычной игре герой должен видеть родное время движка
+        public static bool Active;
 
         static int depth;
         public static bool InHeroContext => depth > 0;
